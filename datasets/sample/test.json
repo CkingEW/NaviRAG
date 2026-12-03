@@ -1,0 +1,11 @@
+[
+  {
+    "question": "Where was the architect of the Willow Bridge born?",
+    "answer": "Cedar Bay",
+    "supporting_facts": [["Willow Bridge", 0], ["Mira Chen", 0]],
+    "context": [
+      ["Willow Bridge", ["The Willow Bridge was designed by Mira Chen."]],
+      ["Mira Chen", ["Mira Chen was born in Cedar Bay."]]
+    ]
+  }
+]

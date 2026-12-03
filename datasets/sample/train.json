@@ -1,0 +1,8 @@
+[
+  {
+    "question": "Which town is home to the Willow Bridge?",
+    "answer": "Riverton",
+    "supporting_facts": [["Riverton", 0]],
+    "context": [["Riverton", ["Riverton is home to the Willow Bridge."]]]
+  }
+]

@@ -1,6 +1,11 @@
 __pycache__/
 logs/
-datasets/
+/datasets/*
+!/datasets/sample/
+outputs/
+*.log
+/navirag.pdf
+/RECOVERED_CODEX_CHAT.md
 .vscode/
 .idea/
 .env

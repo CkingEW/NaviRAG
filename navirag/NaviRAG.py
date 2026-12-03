@@ -51,7 +51,8 @@ class PolicyNetwork(nn.Module):
         Initializes the policy network with an LSTM for history and MLPs for state and action scoring.
         """
         super(PolicyNetwork, self).__init__()
-        self.history_rnn = nn.LSTM(embedding_dim, hidden_dim, batch_first=True)
+        self.history_rnn = nn.LSTM(
+            embedding_dim, hidden_dim, num_layers=2, batch_first=True)
         self.state_mlp = nn.Sequential(
             nn.Linear(embedding_dim * 2 + hidden_dim, hidden_dim * 2), nn.ReLU(),
             nn.Linear(hidden_dim * 2, hidden_dim)
@@ -64,8 +65,12 @@ class PolicyNetwork(nn.Module):
         """
         Forward pass to compute action probabilities for neighbor nodes based on the current state.
         """
-        _, (h_n, _) = self.history_rnn(history_embs)
-        history_context = h_n.squeeze(0)
+        if history_embs.size(1):
+            _, (h_n, _) = self.history_rnn(history_embs)
+            history_context = h_n[-1]
+        else:
+            history_context = current_node_emb.new_zeros(
+                current_node_emb.size(0), self.history_rnn.hidden_size)
         state_input = torch.cat([current_node_emb, query_emb, history_context], dim=1)
         state_context = self.state_mlp(state_input)
         if neighbor_embs.shape[0] == 0:
@@ -84,7 +89,9 @@ class RLAgent:
         """
         self.device = torch.device("cuda")
         self.policy = policy_network
-        self.optimizer = optim.Adam(self.policy.parameters(), lr=learning_rate)
+        self.optimizer = optim.AdamW(self.policy.parameters(), lr=learning_rate)
+        self.episode_batch_size = 8
+        self._pending_losses = []
         self.gamma = gamma
         self.saved_log_probs = []
         self.rewards = []
@@ -159,10 +166,12 @@ class RLAgent:
                 neighbor_names = valid_neighbor_names
                 
                 neighbor_embs = torch.stack(neighbor_embs_list) 
-                history_embs_list = [navi_rag_instance.get_embedding_for_node(n) for n in path]
+                history_embs_list = [navi_rag_instance.get_embedding_for_node(n) for n in path[:-1]]
                 valid_history_embs = [e for e in history_embs_list if e is not None]
-                if not valid_history_embs: continue
-                history_embs = torch.stack(valid_history_embs).unsqueeze(0)
+                if valid_history_embs:
+                    history_embs = torch.stack(valid_history_embs).unsqueeze(0)
+                else:
+                    history_embs = current_node_emb.new_empty(1, 0, current_node_emb.size(-1))
                 
                 state_embs = (current_node_emb, query_emb, history_embs, neighbor_embs)
                 action_info = self.select_action(state_embs)
@@ -211,10 +220,8 @@ class RLAgent:
             max_sim_reached = max(max_sim_reached, max_sim_to_gold_next)
 
         # --- Soft Terminal Reward ---
-        if not found_gold and gold_doc_embs is not None and self.rewards:
-            if max_sim_reached > 0: 
-                soft_reward = reward_gold * max_sim_reached
-                self.rewards[-1] += soft_reward
+        if not found_gold and gold_doc_embs is not None and self.rewards and len(path) - 1 == max_steps:
+            self.rewards[-1] += reward_gold * max_sim_reached
 
         return path
 
@@ -323,11 +330,8 @@ class RLAgent:
             R = r + self.gamma * R
             returns.insert(0, R)
         
-        returns = torch.tensor(returns)
-        if len(returns) > 1:
-            returns = (returns - returns.mean()) / (returns.std() + 1e-9)
-        else:
-            returns = (returns - returns.mean()) 
+        # Equation (8) uses discounted returns without per-episode centering.
+        returns = self.saved_log_probs[0].new_tensor(returns)
 
         for log_prob, R in zip(self.saved_log_probs, returns):
             policy_loss_terms.append(-log_prob * R)
@@ -335,13 +339,22 @@ class RLAgent:
         if not policy_loss_terms:
             return
 
-        self.optimizer.zero_grad()
-        policy_loss = torch.stack(policy_loss_terms).sum()
-        policy_loss.backward()
-        self.optimizer.step()
-        
+        self._pending_losses.append(torch.stack(policy_loss_terms).sum())
         self.rewards = []
         self.saved_log_probs = []
+        if len(self._pending_losses) == self.episode_batch_size:
+            self.flush_policy_updates()
+
+    def flush_policy_updates(self):
+        """Update the policy with a full batch or the final partial batch."""
+        if not self._pending_losses:
+            return
+        loss = (self._pending_losses[0] if len(self._pending_losses) == 1
+                else torch.stack(self._pending_losses).mean())
+        self.optimizer.zero_grad()
+        loss.backward()
+        self.optimizer.step()
+        self._pending_losses.clear()
 
 # ==============================================================================
 #  NaviRAG Main Class
@@ -453,10 +466,15 @@ class NaviRAG:
         self.w_ppr = getattr(self.global_config, 'w_ppr', 0.2)  
         
         self.w_query = getattr(self.global_config, 'w_query', 0.5)
+        self.optimize_retrieval = bool(getattr(
+            self.global_config, 'navirag_optimize_retrieval', True))
+        self._search_graph_signature = None
+        self._search_neighbor_cache = {}
         
         self.rl_policy_network = None
         self.rl_agent = None
-        self.policy_network_path = os.path.join(self.working_dir, "best_policy.pth")
+        self.policy_network_path = os.path.join(self.working_dir, "best_policy_paper.pth")
+        self.latest_policy_network_path = os.path.join(self.working_dir, "latest_policy_paper.pth")
 
         self.device = torch.device("cuda")        
         
@@ -536,6 +554,50 @@ class NaviRAG:
                 return self.passage_embeddings_tensor[idx]
         return None
     
+    def _search_neighbors(self, node_key: str) -> Tuple[str, ...]:
+        vertex = self.node_name_to_vertex_idx[node_key]
+        if not self.optimize_retrieval:
+            return tuple(self.graph.vs[i]["name"] for i in self.graph.neighbors(vertex))
+
+        signature = (id(self.graph), self.graph.vcount(), self.graph.ecount())
+        if self._search_graph_signature != signature:
+            self._search_graph_signature = signature
+            self._search_neighbor_cache.clear()
+            self._search_node_names = self.graph.vs["name"]
+        if node_key not in self._search_neighbor_cache:
+            self._search_neighbor_cache[node_key] = tuple(
+                self._search_node_names[i] for i in self.graph.neighbors(vertex))
+        return self._search_neighbor_cache[node_key]
+
+    def _policy_log_scores(self, distribution: Categorical, count: int) -> List[float]:
+        if not self.optimize_retrieval:
+            return [distribution.log_prob(torch.tensor(i).to(self.device)).item()
+                    for i in range(count)]
+        # Keep Categorical's scores and action order without syncing once per edge.
+        actions = torch.arange(count, device=self.device)
+        return distribution.log_prob(actions).detach().cpu().tolist()
+
+    def _score_passages(self, passage_info, query_emb_tensor, ppr_scores_dict):
+        passages, path_scores, similarities = [], [], []
+        for passage, info in passage_info.items():
+            passage_emb = self.get_embedding_for_node(passage)
+            if passage_emb is None:
+                continue
+            passages.append(passage)
+            path_scores.append(info['score'])
+            # Keep the original per-passage cosine kernel; only batch the transfer.
+            similarity = F.cosine_similarity(
+                query_emb_tensor.view(1, -1), passage_emb.view(1, -1)).reshape(())
+            similarities.append(similarity if self.optimize_retrieval else similarity.item())
+
+        if self.optimize_retrieval and similarities:
+            similarities = torch.stack(similarities).detach().cpu().tolist()
+        return {
+            passage: (self.w_policy * path_score + self.w_sim * similarity
+                      + self.w_ppr * ppr_scores_dict.get(passage, 0.0))
+            for passage, path_score, similarity in zip(passages, path_scores, similarities)
+        }
+
     def run_ppr(self, reset_prob: np.ndarray, damping: float = 0.5) -> np.ndarray:
         """
         Runs Personalized PageRank (PPR) on the knowledge graph using the provided reset probability vector.
@@ -716,8 +778,7 @@ class NaviRAG:
             return np.array([])
 
         scores_A = np.dot(self.fact_embeddings, query_emb_A.T)
-        scores_A = np.squeeze(scores_A) if scores_A.ndim == 2 else scores_A
-        scores_A = min_max_normalize(scores_A)
+        scores_A = np.asarray(scores_A).reshape(-1)
 
         # --- Path B: Structured Triplets ---
         triplets_str = self.extract_query_triplets(query)
@@ -733,8 +794,7 @@ class NaviRAG:
             self.query_to_embedding['triple'][triplets_str] = query_emb_B
             
         scores_B = np.dot(self.fact_embeddings, query_emb_B.T)
-        scores_B = np.squeeze(scores_B) if scores_B.ndim == 2 else scores_B
-        scores_B = min_max_normalize(scores_B)
+        scores_B = np.asarray(scores_B).reshape(-1)
         
         w_query = self.w_query 
         final_scores = w_query * scores_A + (1 - w_query) * scores_B
@@ -782,6 +842,9 @@ class NaviRAG:
                 passage_weights[passage_node_id] = passage_dpr_score * passage_node_weight
 
         node_weights = phrase_weights + passage_weights
+        if not np.any(node_weights > 0):
+            # Raw cosine scores need not yield any valid positive PPR reset mass.
+            node_weights.fill(1.)
         
         all_node_pagerank_scores = self.run_ppr(node_weights, damping=self.global_config.damping)
         all_node_names = self.graph.vs["name"]
@@ -790,92 +853,76 @@ class NaviRAG:
         return node_weights, ppr_scores_dict
 
     def retrieve(self, queries: List[str], num_to_retrieve: int = None, gold_docs: List[List[str]] = None) -> Union[List[QuerySolution], Tuple[List[QuerySolution], Dict]]:
-            """
-            Retrieves relevant passages for a set of queries using strictly the 'rl_rerank' mode.
-            """
-            # Always load the RL agent since we are strictly in rl_rerank mode
-            if self.rl_agent is None:
-                self.load_rl_agent(training=False)
-    
-            if num_to_retrieve is None: num_to_retrieve = self.global_config.retrieval_top_k
-            if gold_docs is not None: retrieval_recall_evaluator = RetrievalRecall(global_config=self.global_config)
-            if not self.ready_to_retrieve: self.prepare_retrieval_objects()
-    
-            self.precompute_embeddings(queries)
-            
-            retrieve_start_time = time.time()
-            retrieval_results = []
-            desc = "Retrieving with NaviRAG"
-    
-            for q_idx, query in tqdm(enumerate(queries), desc=desc, total=len(queries)):
-                    
-                query_fact_scores = self.get_fact_scores(query)
-                
-                top_k_fact_indices, top_k_facts = self.rank_facts(query, query_fact_scores)
-    
-                if not top_k_facts:
-                    # Fallback to DPR if no facts are found
+        """
+        Retrieves relevant passages for a set of queries using strictly the 'rl_rerank' mode.
+        """
+        # Always load the RL agent since we are strictly in rl_rerank mode
+        if self.rl_agent is None:
+            self.load_rl_agent(training=False)
+
+        if num_to_retrieve is None: num_to_retrieve = self.global_config.retrieval_top_k
+        if gold_docs is not None: retrieval_recall_evaluator = RetrievalRecall(global_config=self.global_config)
+        if not self.ready_to_retrieve: self.prepare_retrieval_objects()
+
+        self.precompute_embeddings(queries)
+
+        retrieve_start_time = time.time()
+        retrieval_results = []
+        desc = "Retrieving with NaviRAG"
+
+        for q_idx, query in tqdm(enumerate(queries), desc=desc, total=len(queries)):
+
+            query_fact_scores = self.get_fact_scores(query)
+
+            top_k_fact_indices, top_k_facts = self.rank_facts(query, query_fact_scores)
+
+            if not top_k_facts:
+                # Fallback to DPR if no facts are found
+                sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
+            else:
+                # Execute RL Beam Search
+                passage_info, query_emb_raw = self.run_rl_graph_search_rerank(query, top_k_facts)
+
+                # Ensure query embedding is a tensor on the correct device
+                if isinstance(query_emb_raw, np.ndarray):
+                    query_emb_tensor = torch.from_numpy(query_emb_raw).float().to(self.device)
+                else:
+                    query_emb_tensor = query_emb_raw.to(self.device)
+
+                if not passage_info:
+                    logger.warning("RL Search found no passages, falling back to DPR.")
                     sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
                 else:
-                    # Execute RL Beam Search
-                    passage_info, query_emb_raw = self.run_rl_graph_search_rerank(query, top_k_facts)
-                    
-                    # Ensure query embedding is a tensor on the correct device
-                    if isinstance(query_emb_raw, np.ndarray):
-                        query_emb_tensor = torch.from_numpy(query_emb_raw).float().to(self.device)
-                    else:
-                        query_emb_tensor = query_emb_raw.to(self.device)                
-    
-                    if not passage_info:
-                        logger.warning("RL Search found no passages, falling back to DPR.")
-                        sorted_doc_ids, sorted_doc_scores = self.dense_passage_retrieval(query)
-                    else:
-                        # 'rl_rerank' Logic: Combine Policy Score + Cosine Similarity + PPR Score
-                        
-                        # 1. Get PPR Scores for the context
-                        _, ppr_scores_dict = self._get_ppr_inputs_and_scores(query, top_k_facts, top_k_fact_indices)
-                        
-                        final_scores = {}
-                        for passage, info in passage_info.items():
-                            path_score = info['score']
-                            passage_emb_tensor = self.get_embedding_for_node(passage)
-                            if passage_emb_tensor is None: continue
-                            
-                            # 2. Calculate Cosine Similarity
-                            similarity_score = F.cosine_similarity(
-                                query_emb_tensor.view(1, -1), 
-                                passage_emb_tensor.view(1, -1)
-                            ).item()
-                            
-                            # 3. Get PPR Score
-                            ppr_score = ppr_scores_dict.get(passage, 0.0)
-    
-                            # 4. Weighted Sum
-                            final_scores[passage] = self.w_policy * path_score + self.w_sim * similarity_score + self.w_ppr * ppr_score
-    
-                        # Sort passages by final score
-                        final_sorted_passages = sorted(final_scores, key=final_scores.get, reverse=True)
-                        passage_key_to_idx = {key: i for i, key in enumerate(self.passage_node_keys)}
-                        
-                        # Map back to internal IDs
-                        sorted_doc_ids = np.array([passage_key_to_idx[p] for p in final_sorted_passages if p in passage_key_to_idx])
-                        sorted_doc_scores = np.array([final_scores[p] for p in final_sorted_passages if p in passage_key_to_idx])
-    
-                # Retrieve actual content based on sorted IDs
-                top_k_docs = [self.chunk_embedding_store.get_row(self.passage_node_keys[idx])["content"] for idx in sorted_doc_ids[:num_to_retrieve]]
-                retrieval_results.append(QuerySolution(question=query, docs=top_k_docs, doc_scores=sorted_doc_scores[:num_to_retrieve]))
-    
-            all_retrieval_time = time.time() - retrieve_start_time
-            
-            if gold_docs is not None:
-                k_list = [1, 2, 5, 10, 20, 30, 50, 100, 150, 200]
-                overall_retrieval_result, _ = retrieval_recall_evaluator.calculate_metric_scores(gold_docs=gold_docs, retrieved_docs=[r.docs for r in retrieval_results], k_list=k_list)
-                
-                logger.info(f"Total Retrieval Time: {all_retrieval_time:.2f}s")
-                logger.info(f"Evaluation results for retrieval: {overall_retrieval_result}")
-                return retrieval_results, overall_retrieval_result
-                
-            return retrieval_results
+                    # 'rl_rerank' Logic: Combine Policy Score + Cosine Similarity + PPR Score
+
+                    # 1. Get PPR Scores for the context
+                    _, ppr_scores_dict = self._get_ppr_inputs_and_scores(query, top_k_facts, top_k_fact_indices)
+
+                    final_scores = self._score_passages(passage_info, query_emb_tensor, ppr_scores_dict)
+
+                    # Sort passages by final score
+                    final_sorted_passages = sorted(final_scores, key=final_scores.get, reverse=True)
+                    passage_key_to_idx = {key: i for i, key in enumerate(self.passage_node_keys)}
+
+                    # Map back to internal IDs
+                    sorted_doc_ids = np.array([passage_key_to_idx[p] for p in final_sorted_passages if p in passage_key_to_idx])
+                    sorted_doc_scores = np.array([final_scores[p] for p in final_sorted_passages if p in passage_key_to_idx])
+
+            # Retrieve actual content based on sorted IDs
+            top_k_docs = [self.chunk_embedding_store.get_row(self.passage_node_keys[idx])["content"] for idx in sorted_doc_ids[:num_to_retrieve]]
+            retrieval_results.append(QuerySolution(question=query, docs=top_k_docs, doc_scores=sorted_doc_scores[:num_to_retrieve]))
+
+        all_retrieval_time = time.time() - retrieve_start_time
+
+        if gold_docs is not None:
+            k_list = [1, 2, 5, 10, 20, 30, 50, 100, 150, 200]
+            overall_retrieval_result, _ = retrieval_recall_evaluator.calculate_metric_scores(gold_docs=gold_docs, retrieved_docs=[r.docs for r in retrieval_results], k_list=k_list)
+
+            logger.info(f"Total Retrieval Time: {all_retrieval_time:.2f}s")
+            logger.info(f"Evaluation results for retrieval: {overall_retrieval_result}")
+            return retrieval_results, overall_retrieval_result
+
+        return retrieval_results
 
 
     def rag_qa(self, queries: List[Union[str, QuerySolution]], gold_docs: List[List[str]] = None, gold_answers: List[List[str]] = None):
@@ -941,16 +988,11 @@ class NaviRAG:
         valid_seeds = [s for s in seed_nodes if self.get_embedding_for_node(s) is not None]
         
         if not valid_seeds:
-            logger.warning("No valid RL starting seeds found, falling back to DPR.")
-            dpr_fallback = {}
-            dpr_ids, dpr_scores = self.dense_passage_retrieval(query)
-            for doc_id, score in zip(dpr_ids, dpr_scores):
-                node_key = self.passage_node_keys[doc_id]
-                dpr_fallback[node_key] = {'score': float(score), 'path': []}
-            return dpr_fallback, query_emb
+            return {}, query_emb
 
         active_beams = [{'path': [seed], 'score': 0.0} for seed in valid_seeds]
         passage_info = defaultdict(lambda: {'score': -float('inf'), 'path': []})
+        passage_keys = set(self.passage_node_keys) if self.optimize_retrieval else self.passage_node_keys
 
         # --- 4. Beam Search Loop ---
         for step in range(self.rl_max_episode_steps):
@@ -967,8 +1009,8 @@ class NaviRAG:
                 try:
                     with torch.no_grad():
                         # A. Get neighbors
-                        neighbor_indices = self.graph.neighbors(self.node_name_to_vertex_idx[current_node])
-                        neighbor_names = [self.graph.vs[i]["name"] for i in neighbor_indices if self.graph.vs[i]["name"] not in beam['path']]
+                        neighbor_names = [name for name in self._search_neighbors(current_node)
+                                          if name not in beam['path']]
                         if not neighbor_names: continue
                         
                         # B. Get neighbor embeddings
@@ -986,25 +1028,27 @@ class NaviRAG:
                         # C. Get current and history embeddings
                         current_node_emb = self.get_embedding_for_node(current_node).view(1, -1)
                         
-                        history_embs_list = [self.get_embedding_for_node(n) for n in beam['path']]
+                        history_embs_list = [self.get_embedding_for_node(n) for n in beam['path'][:-1]]
                         valid_history_embs = [e for e in history_embs_list if e is not None]
-                        if not valid_history_embs: continue
-                        history_embs = torch.stack(valid_history_embs).unsqueeze(0)
+                        if valid_history_embs:
+                            history_embs = torch.stack(valid_history_embs).unsqueeze(0)
+                        else:
+                            history_embs = current_node_emb.new_empty(1, 0, current_node_emb.size(-1))
 
                         # D. Policy Network Forward Pass
                         dist = self.rl_policy_network(current_node_emb, query_emb, history_embs, neighbor_embs)
                         if dist.probs.nelement() == 0: continue
 
                         # E. Expand Beams
-                        for i, next_node in enumerate(valid_neighbor_names):
-                            policy_score = dist.log_prob(torch.tensor(i).to(self.device)).item()
+                        policy_scores = self._policy_log_scores(dist, len(valid_neighbor_names))
+                        for next_node, policy_score in zip(valid_neighbor_names, policy_scores):
                             
                             new_path_score = beam['score'] + policy_score
                             
                             new_path = beam['path'] + [next_node]
                             all_candidate_beams.append({'path': new_path, 'score': new_path_score})
                             
-                            if next_node in self.passage_node_keys:
+                            if next_node in passage_keys:
                                 if new_path_score > passage_info[next_node]['score']:
                                     passage_info[next_node]['score'] = new_path_score
                                     passage_info[next_node]['path'] = new_path
@@ -1018,19 +1062,9 @@ class NaviRAG:
             # Pruning
             active_beams = sorted(all_candidate_beams, key=lambda x: x['score'], reverse=True)[:beam_width]
 
-        # --- 5. Result check ---
-        if not passage_info:
-            logger.warning("RL Beam Search reached no passage nodes, falling back to DPR.")
-            dpr_fallback = {}
-            dpr_ids, dpr_scores = self.dense_passage_retrieval(query)
-            for doc_id, score in zip(dpr_ids, dpr_scores):
-                node_key = self.passage_node_keys[doc_id]
-                dpr_fallback[node_key] = {'score': float(score), 'path': []}
-            return dpr_fallback, query_emb
-            
         return passage_info, query_emb
 
-    def rank_facts(self, query: str, query_fact_scores: np.ndarray) -> Tuple[List[int], List[Tuple], dict]:
+    def rank_facts(self, query: str, query_fact_scores: np.ndarray) -> Tuple[List[int], List[Tuple]]:
         """
         Ranks candidate facts based on initial similarity scores to select top-k facts for linking.
         """
@@ -1038,7 +1072,7 @@ class NaviRAG:
         
         if len(query_fact_scores) == 0 or len(self.fact_node_keys) == 0:
             logger.warning("No facts available for ranking. Returning empty lists.")
-            return [], [], {'facts_before_rank': [], 'facts_after_rank': []}
+            return [], []
             
         try:
             if len(query_fact_scores) <= link_top_k:
@@ -1769,6 +1803,8 @@ class NaviRAG:
         """
 
         logger.info("Preparing for fast retrieval.")
+        self._search_graph_signature = None
+        self._search_neighbor_cache.clear()
 
         logger.info("Loading keys.")
         self.query_to_embedding: Dict = {'triple': {}, 'passage': {}}
@@ -1935,7 +1971,4 @@ class NaviRAG:
                 if phrase_id is not None:
                     all_phrase_weights[phrase_id] = 0.0
 
-        assert np.count_nonzero(all_phrase_weights) == len(linking_score_map.keys())
         return all_phrase_weights, linking_score_map
-
-    

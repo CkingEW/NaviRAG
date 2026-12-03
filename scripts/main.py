@@ -76,7 +76,7 @@ def main():
     parser.add_argument('--dataset', type=str, default='2wikimultihopqa', help='Dataset name for evaluation')
     parser.add_argument('--llm_base_url', type=str, default='https://api.openai.com/v1', help='LLM base URL')
     parser.add_argument('--llm_name', type=str, default='meta/llama-4-maverick-17b-128e-instruct', help='LLM name')
-    parser.add_argument('--embedding_name', type=str, default='Qwen/Qwen3-Embedding-4B ', help='Embedding model name')
+    parser.add_argument('--embedding_name', type=str, default='Qwen/Qwen3-Embedding-4B', help='Embedding model name')
     parser.add_argument('--save_dir', type=str, default='outputs', help='Directory where index and RL model are saved')
 
     
@@ -88,8 +88,7 @@ def main():
     corpus_path = f"datasets/{dataset_name}/{dataset_name}_corpus.json"
     
     if not os.path.exists(corpus_path):
-        logger.error(f"Corpus file not found at {corpus_path}")
-        return
+        parser.error(f"Corpus file not found at {corpus_path}")
 
     with open(corpus_path, "r") as f:
         corpus = json.load(f)
@@ -102,11 +101,12 @@ def main():
     samples_path = f"datasets/{dataset_name}/test.json"
     
     if not os.path.exists(samples_path):
-        logger.error(f"Test samples file not found at {samples_path}")
-        return
+        parser.error(f"Test samples file not found at {samples_path}")
 
     with open(samples_path, "r") as f:
         samples = json.load(f)
+    if not samples:
+        parser.error(f"Test samples file is empty: {samples_path}")
     
     all_queries = [s['question'] for s in samples]
     gold_answers = get_gold_answers(samples)
@@ -138,6 +138,8 @@ def main():
 
     navirag = NaviRAG(global_config=config)
 
+    if not os.path.isfile(navirag.policy_network_path):
+        parser.error(f"Policy checkpoint not found: {navirag.policy_network_path}. Run train.py first.")
     navirag.index(docs)
 
     # 3. Execute Retrieval and QA

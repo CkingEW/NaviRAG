@@ -29,120 +29,96 @@ Designed for flexibility, NaviRAG operates on **Schema-less Knowledge Graphs** c
 Utilizes **Target-Driven Reward Shaping** to provide dense supervision signals. The agent can be effectively trained with limited data to achieve state-of-the-art performance on complex multi-hop QA benchmarks.
 
 
-## 🚀 Installation
+## Installation
 
-We recommend using **Conda** to manage the environment.
+NaviRAG uses a CUDA-capable NVIDIA GPU for the embedding model and navigation policy.
 
-
-1. **Create a Conda environment (Python 3.12):**
 ```bash
-conda create -n navirag python=3.12
+git clone https://github.com/CkingEW/NaviRAG.git
+cd NaviRAG
+conda create -y -n navirag python=3.12
 conda activate navirag
-
+python -m pip install -r requirements.txt
 ```
 
+## Quick Start
 
-2. **Install PyTorch:**
-Install the version appropriate for your CUDA setup. For example:
+Run the following commands from the repository root. The included synthetic
+`sample` dataset exercises indexing, training, retrieval, and question answering.
+It is not a benchmark. The embedding model is downloaded on first use if not cached.
+
+The example uses an NVIDIA API key and the paper's LLM. Use an OpenAI-compatible
+endpoint and model available to your account; if you change either, use the same
+settings for training and evaluation.
+
 ```bash
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+read -r -s -p 'LLM API key: ' OPENAI_API_KEY
+printf '\n'
+export OPENAI_API_KEY
+export LLM_BASE_URL="https://integrate.api.nvidia.com/v1"
+export LLM_MODEL="meta/llama-4-maverick-17b-128e-instruct"
+export EMBEDDING_MODEL="Qwen/Qwen3-Embedding-4B"
 
+python scripts/train.py --dataset sample --epochs 1 \
+  --llm_base_url "$LLM_BASE_URL" --llm_name "$LLM_MODEL" \
+  --embedding_name "$EMBEDDING_MODEL" --save_dir outputs
+
+python scripts/main.py --dataset sample \
+  --llm_base_url "$LLM_BASE_URL" --llm_name "$LLM_MODEL" \
+  --embedding_name "$EMBEDDING_MODEL" --save_dir outputs
 ```
 
+Training selects the best checkpoint by validation Recall@10 and saves it as
+`best_policy_paper.pth` under `outputs/<dataset>/<llm>_<embedding>/`. Evaluation
+loads that checkpoint, reports retrieval recall, and generates answers from the
+first 10 retrieved passages.
 
-3. **Install remaining dependencies:**
-```bash
-pip install -r requirements.txt
+## Benchmark or Custom Data
 
-```
-
-
-4. **Environment Setup:**
-Ensure you have your LLM API keys set up (e.g., `OPENAI_API_KEY`) or a local vLLM endpoint ready for the OpenIE and QA processes.
-
-## 📊 Data Preparation
-
-Place your datasets in the `datasets/` folder. The expected structure for a dataset (e.g., `2wikimultihopqa`) is:
+Create the following files before running training. The repository includes only
+the sample data; the scripts load the supplied splits without modifying them.
 
 ```text
-datasets/
-└── 2wikimultihopqa/
-    ├── 2wikimultihopqa_corpus.json  # The full corpus
-    ├── test.json                    # Test queries and gold answers
-    ├── train.json                   # (Generated automatically by train.py)
-    └── val.json                     # (Generated automatically by train.py)
-
+datasets/2wikimultihopqa/
+├── 2wikimultihopqa_corpus.json
+├── train.json
+├── val.json
+└── test.json
 ```
 
-**Data Format:**
+The corpus is a JSON array of objects with `title` and `text` strings. Each
+split is a JSON array of questions with answers and evidence annotations. The
+included [sample files](datasets/sample/) show the format. Evidence titles and
+text must match entries in the corpus. All three splits must be nonempty and
+must not share questions.
 
-* **Corpus (`*_corpus.json`)**: A list of dictionaries.
-```json
-[{"title": "Doc Title", "text": "Content of the document..."}]
+To use the benchmark scale described in the paper, prepare 1,000 training
+questions, 1,000 test questions, and a separate validation set. In both commands
+above, replace `--dataset sample` with `--dataset 2wikimultihopqa`, and set
+`--epochs 30` for training. A custom dataset uses the same file layout under
+`datasets/<name>/` and does not need to match the benchmark size.
 
-```
+## Training and Retrieval
 
+NaviRAG uses a two-layer LSTM and trains with REINFORCE and AdamW. It updates
+the policy after eight learning trajectories and updates with any remaining
+trajectories at the end of the epoch. The default inference uses beam search
+and combines policy confidence, semantic similarity, and PPR for reranking.
+If graph search finds no passage, it returns the dense ranking directly.
 
-* **Samples (`test.json`)**:
-```json
-[
-  {
-    "question": "Who is the director...",
-    "answer": ["Person Name"],
-    "supporting_facts": [["Doc Title", 0]],
-    "context": [["Doc Title", ["Sentence 1", "Sentence 2"]]]
-  }
-]
+### Retrieval Performance
 
-```
+NaviRAG caches graph neighbors and batches device-to-host transfers of policy and
+cosine scores by default. This leaves the beam search, PPR, score weights, and
+checkpoints unchanged. To compare against the unoptimized path, initialize NaviRAG
+with `BaseConfig(navirag_optimize_retrieval=False, ...)`.
 
-
-
-## 🏃 Usage
-
-### 1. Training the RL Agent (`train.py`)
-
-Train the navigation policy network. This script handles data splitting, index creation, and the RL training loop.
-
-**Note:** You must specify the embedding model used for encoding nodes.
+The offline regression tests compare paths, document order, and scores without
+calling an LLM:
 
 ```bash
-python train.py \
-  --dataset 2wikimultihopqa \
-  --epochs 30 \
-  --val_split 0.1 \
-  --llm_name "meta/llama-4-maverick-17b-128e-instruct" \
-  --embedding_name "Qwen/Qwen3-Embedding-4B" \
-  --save_dir outputs
-
+python -m unittest discover -s tests
 ```
-
-**Key Arguments:**
-
-* `--dataset`: Dataset name (default: `2wikimultihopqa`).
-* `--embedding_name`: The embedding model used for encoding nodes (default: `Qwen/Qwen3-Embedding-4B`).
-* `--epochs`: Number of training epochs (default: `30`).
-* `--val_split`: Fraction of data to use for validation (default: `0.1`).
-* `--force_index_from_scratch`: Set to `true` to force rebuilding the graph index.
-
-### 2. Running Evaluation (`main.py`)
-
-Evaluate the trained NaviRAG model on the test set.
-
-```bash
-python main.py \
-  --dataset 2wikimultihopqa \
-  --llm_name "meta/llama-4-maverick-17b-128e-instruct" \
-  --embedding_name "Qwen/Qwen3-Embedding-4B" \
-  --save_dir outputs
-
-```
-
-**Key Arguments:**
-
-* `--dataset`: Dataset to evaluate (default: `2wikimultihopqa`).
-* `--embedding_name`: **Must match** the embedding model used during training.
-* `--save_dir`: Directory where the trained model (`best_policy.pth`) is stored (default: `outputs`).
 
 ## 🤝 Acknowledgements
 
@@ -170,12 +146,12 @@ NaviRAG/
 │   ├── train.py             # Training script for the RL Agent
 │   ├── main_dpr.py          # Standard RAG baseline script
 │   └── ...
-├── datasets/                # Data storage
-│   └── <dataset_name>/      # e.g., 2wikimultihopqa/
-│       ├── <name>_corpus.json
+├── datasets/                # Sample data and local benchmark datasets
+│   └── sample/
+│       ├── sample_corpus.json
 │       ├── test.json
-│       ├── train.json       # Generated by train.py
-│       └── val.json         # Generated by train.py
+│       ├── train.json
+│       └── val.json
 ├── outputs/                 # Directory for logs, indices, and saved RL models
 ├── requirements.txt         # Project dependencies
 └── README.md

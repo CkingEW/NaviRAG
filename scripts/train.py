@@ -87,89 +87,23 @@ def precompute_gold_embeddings(navirag: NaviRAG, all_data_points: List[Dict]) ->
     return cache
 
 
-def prepare_datasets(dataset_name: str, base_dir: str, val_split: float, test_split: float, random_seed: int = 42) -> Tuple[List[Dict], List[Dict]]:
-    """
-    Check if dataset splits exist; if not, create and save them.
-    Ensures that for small datasets, each split has at least one sample.
-    Returns training and validation samples.
-    """
-    train_path = os.path.join(base_dir, "train.json")
-    val_path = os.path.join(base_dir, "val.json")
-    test_path = os.path.join(base_dir, "test.json")
+def load_splits(base_dir: str) -> Tuple[List[Dict], List[Dict]]:
+    root = Path(base_dir)
+    paths = [root / f"{name}.json" for name in ("train", "val", "test")]
+    if not all(path.is_file() for path in paths):
+        missing = ", ".join(str(path) for path in paths if not path.is_file())
+        raise ValueError(f"Missing dataset splits: {missing}")
 
-    if os.path.exists(train_path) and os.path.exists(val_path) and os.path.exists(test_path):
-        logger.info("Found existing dataset splits, loading directly...")
-        with open(train_path, "r") as f:
-            train_samples = json.load(f)
-        with open(val_path, "r") as f:
-            val_samples = json.load(f)
-        
-        # Add check: if loaded files are empty, warn user
-        if not train_samples or not val_samples:
-             logger.warning("Loaded dataset splits contain empty training or validation sets. This may cause issues.")
-        else:
-            logger.info(f"Loaded: {len(train_samples)} training samples, {len(val_samples)} validation samples.")
-            logger.info(f"Test set saved at {test_path}, will not be used during training.")
-        return train_samples, val_samples
+    train, val, test = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    if not train or not val or not test:
+        raise ValueError("Training, validation, and test splits must be nonempty.")
 
-    logger.info("No dataset splits found, creating new splits...")
-    original_data_path = f"datasets/{dataset_name}/{dataset_name}.json"
-    if not os.path.exists(original_data_path):
-        raise FileNotFoundError(f"Original dataset file not found: {original_data_path}")
-
-    with open(original_data_path, "r") as f:
-        all_samples = json.load(f)
-
-    random.seed(random_seed)
-    random.shuffle(all_samples)
-
-    total_size = len(all_samples)
-    
-    # Handle edge cases for very small datasets
-    if total_size < 3:
-        logger.warning(f"Dataset size ({total_size}) is too small to split into train/val/test.")
-        train_samples = all_samples
-        val_samples = all_samples
-        test_samples = all_samples
-        logger.warning("All samples will be used for training.")
-
-    else:
-        # **Ensure test and validation sets have at least one sample**
-        test_size = max(1, int(total_size * test_split))
-        val_size = max(1, int(total_size * val_split))
-        
-        # Ensure training set also has at least one sample
-        if total_size - test_size - val_size < 1:
-            # If not enough for training, prioritize test and val, then borrow from val for train
-            val_size = max(1, val_size - 1)
-            if total_size - test_size - val_size < 1:
-                # Extreme case: still not enough, borrow from test
-                test_size = max(1, test_size - 1)
-
-        train_size = total_size - test_size - val_size
-        if train_size < 1:
-             raise ValueError(f"Dataset size ({total_size}) is too small to maintain at least one sample for Test ({test_size}) and Val ({val_size}) while keeping samples for Train.")
-
-        test_samples = all_samples[:test_size]
-        val_samples = all_samples[test_size : test_size + val_size]
-        train_samples = all_samples[test_size + val_size :]
-
-    # --- Ensure directory exists and save files ---
-    os.makedirs(base_dir, exist_ok=True)
-
-    with open(test_path, "w") as f:
-        json.dump(test_samples, f, indent=4)
-    logger.info(f"Test set saved to {test_path} ({len(test_samples)} samples)")
-
-    with open(val_path, "w") as f:
-        json.dump(val_samples, f, indent=4)
-    logger.info(f"Validation set saved to {val_path} ({len(val_samples)} samples)")
-
-    with open(train_path, "w") as f:
-        json.dump(train_samples, f, indent=4)
-    logger.info(f"Training set saved to {train_path} ({len(train_samples)} samples)")
-
-    return train_samples, val_samples
+    groups = [{row["question"].strip().casefold() for row in split}
+              for split in (train, val, test)]
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        if groups[i] & groups[j]:
+            raise ValueError(f"Found overlapping questions in {paths[i]} and {paths[j]}.")
+    return train, val
 
 
 def train_rl_agent_epoch(navirag: NaviRAG, training_data: List[Dict], epoch_num: int, gold_emb_cache: Dict[str, torch.Tensor]):
@@ -226,6 +160,7 @@ def train_rl_agent_epoch(navirag: NaviRAG, training_data: List[Dict], epoch_num:
         agent.update_policy()
         progress_bar.set_postfix({"Avg Reward": f"{total_epoch_reward / (progress_bar.n + 1):.2f}"})
 
+    agent.flush_policy_updates()
     avg_reward = total_epoch_reward / len(training_data) if training_data else 0
     logger.info(f"Epoch {epoch_num} [Training] Completed. Avg Reward: {avg_reward:.2f}")
     return avg_reward
@@ -236,33 +171,30 @@ def main():
     parser.add_argument('--dataset', type=str, default='2wikimultihopqa', help='Dataset name for evaluation')
     parser.add_argument('--llm_base_url', type=str, default='https://api.openai.com/v1', help='LLM base URL')
     parser.add_argument('--llm_name', type=str, default='meta/llama-4-maverick-17b-128e-instruct', help='LLM name')
-    parser.add_argument('--embedding_name', type=str, default='Qwen/Qwen3-Embedding-4B ', help='Embedding model name')
+    parser.add_argument('--embedding_name', type=str, default='Qwen/Qwen3-Embedding-4B', help='Embedding model name')
     parser.add_argument('--force_index_from_scratch', type=str, default='false', help='Force re-indexing')
     parser.add_argument('--epochs', type=int, default=30, help='Number of epochs for RL training')
-    parser.add_argument('--save_dir', type=str, default='outputs', help='Save directory for index, models, and data splits')
-    parser.add_argument('--val_split', type=float, default=0.1, help='Fraction of data to use for validation (e.g., 0.1 for 10%)')
-    parser.add_argument('--test_split', type=float, default=0.5, help='Fraction of data to use for the final test set')
+    parser.add_argument('--save_dir', type=str, default='outputs', help='Save directory for index and models')
     parser.add_argument('--validate_every_n_epochs', type=int, default=5, help='Run validation every N epochs')
     args = parser.parse_args()
+    if args.epochs < 1 or args.validate_every_n_epochs < 1:
+        parser.error("--epochs and --validate_every_n_epochs must be positive.")
 
     dataset_name = args.dataset
     save_dir = os.path.join(args.save_dir, dataset_name)
 
     # --- 1. Prepare Datasets ---
     dataset_output_dir = f"datasets/{dataset_name}"
-    train_samples, val_samples = prepare_datasets(
-        dataset_name=dataset_name,
-        base_dir=dataset_output_dir,
-        val_split=args.val_split,
-        test_split=args.test_split
-    )
+    try:
+        train_samples, val_samples = load_splits(dataset_output_dir)
+    except ValueError as error:
+        parser.error(str(error))
 
     # Load Corpus
     corpus_path = f"datasets/{dataset_name}/{dataset_name}_corpus.json"
     
     if not os.path.exists(corpus_path):
-        logger.error(f"Corpus file not found: {corpus_path}")
-        return
+        parser.error(f"Corpus file not found: {corpus_path}")
 
     with open(corpus_path, "r") as f:
         corpus = json.load(f)
@@ -311,14 +243,14 @@ def main():
     # --- 3. Training and Validation Loop ---
     best_val_recall10 = -1.0
     best_epoch = -1
-    best_model_path = os.path.join(navirag.working_dir, "best_policy.pth")
+    best_model_path = navirag.policy_network_path
 
     logger.info("--- Starting Training and Validation Loop ---")
     for epoch in range(1, args.epochs + 1):
         
         train_rl_agent_epoch(navirag, training_data, epoch, gold_emb_cache)
         
-        if epoch % args.validate_every_n_epochs == 0:
+        if epoch % args.validate_every_n_epochs == 0 or epoch == args.epochs:
             logger.info(f"--- Epoch {epoch}: Evaluating on Validation Set ---")
             
             navirag.rl_policy_network.eval() 
@@ -345,7 +277,7 @@ def main():
 
         # Save "latest" model every 10 epochs
         if epoch % 10 == 0:
-             latest_model_path = os.path.join(navirag.working_dir, "latest_policy.pth")
+             latest_model_path = navirag.latest_policy_network_path
              torch.save(navirag.rl_policy_network.state_dict(), latest_model_path)
              logger.info(f"Saved latest model checkpoint to {latest_model_path}")
 

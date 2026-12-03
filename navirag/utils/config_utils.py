@@ -232,6 +232,10 @@ class BaseConfig:
         default=None,
         metadata={"help": "Length of the corpus to use."}
     )
+    navirag_optimize_retrieval: bool = field(
+        default=True,
+        metadata={"help": "Use cached graph neighbors and batched retrieval score transfers."}
+    )
     
     
     def __post_init__(self):
